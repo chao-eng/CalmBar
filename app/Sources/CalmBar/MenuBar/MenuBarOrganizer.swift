@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Combine
 
 @MainActor
@@ -14,6 +15,9 @@ public final class MenuBarOrganizer: ObservableObject {
     private let btnSeparate = NSStatusBar.system.statusItem(withLength: 20.0)
 
     private let normalLength: CGFloat = 20.0
+    /// 收纳态分隔符收窄到这个宽度：斜线不再显示，但锚点仍留在布局里，
+    /// 这样收纳状态下还能读到边界、重新计算白名单。
+    private let collapsedSeparatorLength: CGFloat = 1.0
     private var collapseLength: CGFloat = 10_000.0
     private var calibratedCollapseLength: CGFloat?
     private var restingSeparatorArrowGap: CGFloat?
@@ -22,6 +26,13 @@ public final class MenuBarOrganizer: ObservableObject {
     private var isRecalibrationScheduled = false
     private let collapseCalibrationInterval: TimeInterval = 0.25
     private let collapseCalibrationTolerance: CGFloat = 8
+
+    // macOS 27：收纳改用系统白名单限制，不再撑宽分隔符（撑宽会触发系统自带的 « 溢出按钮）。
+    private var visibilityRestrictionGeneration = 0
+    private var isRestrictingVisibility = false
+    private var lastAppliedRestriction: [String] = []
+    /// 收纳态分隔符是隐藏的，窗口坐标不可靠；记住最后一次算出的边界供重算使用。
+    private var lastSeparationBoundary: CGFloat?
 
     private var autoCollapseTimer: Timer?
     private var hoverMonitor: Any?
@@ -164,14 +175,18 @@ public final class MenuBarOrganizer: ObservableObject {
         updateCollapseLength()
         cancelCollapseCalibration()
 
-        // macOS 27 会移除超长状态项；首次收纳先保持展开宽度，再探测系统接受的上限。
-        btnSeparate.length = calibratedCollapseLength ?? (needsCollapseLengthCalibration ? normalLength : collapseLength)
         setCollapseButtonImage(collapsed: true)
-
         isCollapsed = true
         autoCollapseTimer?.invalidate()
         autoCollapseTimer = nil
 
+        if usesVisibilityRestriction {
+            beginVisibilityRestriction()
+            return
+        }
+
+        // macOS 27 之前的版本：撑宽分隔符把图标推出布局（27 上会触发系统 « 溢出按钮）。
+        btnSeparate.length = calibratedCollapseLength ?? (needsCollapseLengthCalibration ? normalLength : collapseLength)
         if needsCollapseLengthCalibration && calibratedCollapseLength == nil {
             beginCollapseCalibration()
         }
@@ -181,10 +196,40 @@ public final class MenuBarOrganizer: ObservableObject {
         guard isCollapsed else { return }
         cancelCollapseCalibration()
 
-        btnSeparate.length = normalLength
         setCollapseButtonImage(collapsed: false)
         isCollapsed = false
+        // 分隔符只在展开状态显示，用来标记可 ⌘-拖动的收纳边界。
+        if usesVisibilityRestriction { showSeparatorGlyph() }
+
+        if usesVisibilityRestriction {
+            releaseVisibilityRestriction()
+        } else {
+            btnSeparate.length = normalLength
+        }
         startAutoCollapseTimerIfNeeded()
+    }
+
+    /// macOS 27 起菜单栏是系统统一绘制的窗口，撑宽分隔符只会触发系统自带的
+    /// « 溢出按钮，图标并不会真正收起来。因此 27 改用系统白名单限制。
+    ///
+    /// 系统会连白名单里列出的 App 一起隐藏，只要它不在 Applications 目录运行。
+    /// 收纳箭头本身也是状态项，一旦被隐藏用户就再也点不到展开按钮，
+    /// 因此这种安装位置下必须退回撑宽方案。
+    private var usesVisibilityRestriction: Bool {
+        guard #available(macOS 27.0, *) else { return false }
+        guard MenuBarVisibilityRestriction.shared != nil else { return false }
+        return Self.runsFromApplicationsFolder
+    }
+
+    /// 自身是否位于 Applications 目录（系统目录也算）。
+    private static var runsFromApplicationsFolder: Bool {
+        let path = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let folders = FileManager.default.urls(for: .applicationDirectory, in: .localDomainMask)
+            + FileManager.default.urls(for: .applicationDirectory, in: .userDomainMask)
+        return MenuBarVisibleSection.isInstalledPath(
+            path,
+            applicationFolders: folders.map { $0.resolvingSymlinksInPath().standardizedFileURL.path }
+        )
     }
 
     private var needsCollapseLengthCalibration: Bool {
@@ -286,7 +331,7 @@ public final class MenuBarOrganizer: ObservableObject {
         cancelCollapseCalibration()
         calibratedCollapseLength = nil
         restingSeparatorArrowGap = nil
-        btnSeparate.length = normalLength
+        showSeparatorGlyph()
         setCollapseButtonImage(collapsed: false)
         isCollapsed = false
         NSLog("[MenuBarOrganizer] macOS 27 收纳宽度校准失败：%@", reason)
@@ -296,6 +341,148 @@ public final class MenuBarOrganizer: ObservableObject {
     private func cancelCollapseCalibration() {
         collapseCalibrationGeneration += 1
         isCollapseCalibrating = false
+    }
+
+    // MARK: - macOS 27：白名单收纳
+
+    /// 读取收纳边界右侧的可见区，收紧白名单。失败就恢复展开，不留下「已收纳」的假状态。
+    private func beginVisibilityRestriction() {
+        visibilityRestrictionGeneration += 1
+        let generation = visibilityRestrictionGeneration
+        isRestrictingVisibility = true
+        lastAppliedRestriction = []
+
+        Task { [weak self] in
+            guard let self else { return }
+            // 没有辅助功能权限就读不到项目位置，白名单会变成「只留自己」，
+            // 那样会把不该收起的图标全部收走；宁可退回老方案。
+            guard AXIsProcessTrusted() else {
+                self.finishVisibilityRestrictionFailure(reason: "缺少辅助功能权限")
+                return
+            }
+
+            // 边界要在隐藏分隔符之前取：收纳态分隔符不可见，窗口坐标不可信。
+            // 刚启动时状态项还停在 (0, -30) 未进入菜单栏，要等它真正就位。
+            var boundary: CGFloat?
+            for _ in 0..<12 {
+                guard self.isVisibilityRestrictionCurrent(generation) else { return }
+                if self.isSeparatorPlaced(), let value = self.separatorMaxX() {
+                    boundary = value
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard let boundary else {
+                self.finishVisibilityRestrictionFailure(reason: "分隔符尚未布局")
+                return
+            }
+            self.lastSeparationBoundary = boundary
+
+            // 分隔符只用来标记边界：收纳态隐藏斜线但保留锚点，
+            // 长度收窄到 1pt，既能继续读到位置，也不会在菜单栏上留下可见标记。
+            self.hideSeparatorGlyph()
+
+            // 先读位置再收紧：限制生效后被收起的图标在辅助功能里仍是旧坐标，读不到真实边界。
+            let snapshot = await MenuBarItemInventory.snapshot()
+            guard self.isVisibilityRestrictionCurrent(generation) else { return }
+            guard !snapshot.isEmpty else {
+                self.finishVisibilityRestrictionFailure(reason: "读不到其它 App 的菜单栏项目")
+                return
+            }
+
+            let allowed = MenuBarVisibleSection.allowedBundleIdentifiers(
+                items: snapshot,
+                separatorMaxX: boundary,
+                isLeftToRight: NSApp.userInterfaceLayoutDirection == .leftToRight,
+                alwaysAllowed: [Bundle.main.bundleIdentifier ?? "com.chaoeng.CalmBar"]
+            )
+
+            guard let restriction = MenuBarVisibilityRestriction.shared else {
+                // 私有接口不可用：连同原有校准逻辑一起回退，避免死循环。
+                self.finishVisibilityRestrictionFailure(reason: "系统白名单接口不可用")
+                return
+            }
+
+            let accepted = await restriction.apply(allowedBundleIdentifiers: allowed)
+            guard self.isVisibilityRestrictionCurrent(generation) else { return }
+
+            if accepted {
+                self.lastAppliedRestriction = allowed
+                self.isRestrictingVisibility = false
+                NSLog("[MenuBarOrganizer] macOS 27 收纳完成：边界 %.0f，允许 %d 个 App 保持显示",
+                      boundary, allowed.count)
+            } else {
+                self.finishVisibilityRestrictionFailure(reason: "系统拒绝了白名单")
+            }
+        }
+    }
+
+    /// 收纳边界：分隔符右边缘。分隔符左侧的图标即为要收起的一组，
+    /// 用户可以用 ⌘-拖动调整分隔符位置来改变哪些图标保持可见。
+    private func separatorMaxX() -> CGFloat? {
+        guard let separatorFrame = btnSeparate.button?.window?.frame else { return nil }
+        return separatorFrame.maxX
+    }
+
+    private func releaseVisibilityRestriction() {
+        visibilityRestrictionGeneration += 1
+        isRestrictingVisibility = false
+        lastAppliedRestriction = []
+        MenuBarVisibilityRestriction.shared?.release()
+    }
+
+    private func isVisibilityRestrictionCurrent(_ generation: Int) -> Bool {
+        usesVisibilityRestriction && visibilityRestrictionGeneration == generation && isCollapsed
+    }
+
+    /// 显示器或前台应用变化后，菜单栏可用空间变了：重新读一次边界并更新白名单。
+    /// 已经在收纳状态时直接从旧结果切到新结果，不闪出全部图标。
+    ///
+    /// 收纳态分隔符是隐藏的，读不到它的窗口；此时先用上次算出的边界继续，
+    /// 展开后窗口恢复再自然更新。
+    private func reapplyVisibilityRestrictionIfCollapsed() {
+        guard isCollapsed, !isRestrictingVisibility else { return }
+        // 收纳态分隔符是隐藏的，读不到它的窗口；先用上次算出的边界继续，
+        // 展开后窗口恢复再自然更新。
+        if let boundary = separatorMaxX() {
+            lastSeparationBoundary = boundary
+        }
+        guard lastSeparationBoundary != nil else { return }
+        beginVisibilityRestriction()
+    }
+
+    /// 收纳态隐藏分隔符的斜线：清空图标并把宽度收窄到 1pt。
+    /// 但状态项本身仍留在布局里，之后重算边界还能读到它的位置。
+    private func hideSeparatorGlyph() {
+        btnSeparate.button?.image = nil
+        btnSeparate.button?.title = ""
+        btnSeparate.length = collapsedSeparatorLength
+    }
+
+    /// 恢复分隔符斜线。
+    private func showSeparatorGlyph() {
+        if let button = btnSeparate.button {
+            let image = NSImage(systemSymbolName: "line.diagonal", accessibilityDescription: "Separator")
+            image?.isTemplate = true
+            button.image = image
+            button.title = ""
+        }
+        btnSeparate.isVisible = true
+        btnSeparate.length = normalLength
+    }
+
+    /// 白名单失败：回到展开，让用户一切照旧可见可点，而不是停在假收纳状态。
+    private func finishVisibilityRestrictionFailure(reason: String) {
+        visibilityRestrictionGeneration += 1
+        isRestrictingVisibility = false
+        lastAppliedRestriction = []
+        MenuBarVisibilityRestriction.shared?.release()
+        showSeparatorGlyph()
+        btnSeparate.isVisible = true
+        setCollapseButtonImage(collapsed: false)
+        isCollapsed = false
+        NSLog("[MenuBarOrganizer] macOS 27 收纳失败：%@", reason)
+        startAutoCollapseTimerIfNeeded()
     }
 
     private func separatorArrowGap() -> CGFloat? {
@@ -322,13 +509,22 @@ public final class MenuBarOrganizer: ObservableObject {
 
     private func handleScreenParametersChanged() {
         updateCollapseLength()
-        guard needsCollapseLengthCalibration, AppSettings.shared.menuBarOrganizerEnabled else { return }
+        guard AppSettings.shared.menuBarOrganizerEnabled else { return }
+        if usesVisibilityRestriction {
+            reapplyVisibilityRestrictionIfCollapsed()
+            return
+        }
+        guard needsCollapseLengthCalibration else { return }
         calibratedCollapseLength = nil
         restingSeparatorArrowGap = nil
         recalibrateCollapsedMenuBar()
     }
 
     private func recalibrateCollapsedMenuBarIfSeparatorMoved() {
+        if usesVisibilityRestriction {
+            reapplyVisibilityRestrictionIfCollapsed()
+            return
+        }
         guard needsCollapseLengthCalibration,
               AppSettings.shared.menuBarOrganizerEnabled,
               isCollapsed,
