@@ -18,7 +18,8 @@ struct MenuBarCollapseLengthSearchTests {
         #expect(probes.count == 10)
         #expect(search.foundInflatedLength)
         #expect(search.calibratedLength == 69)
-        #expect(probes.contains(4410 / 2))
+        // 二分下界是 expandedLength(20)，首次探测为 (20 + 4410) / 2 = 2215
+        #expect(probes.first == 2215)
     }
 
     @Test("宽屏接受 600pt 时不会错误退回旧的超长宽度")
